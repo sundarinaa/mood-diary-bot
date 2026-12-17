@@ -5,12 +5,21 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 name='Дневник настроения'
-intro='Три коротких вопроса о настроении, энергии и тревоге. Отмечай, как прошёл день, и смотри, что меняется за неделю и месяц.'
+intro='Бот поможет отслеживать твое настроение, энергию и тревогу, а также помогать замечать твои успехи. Отмечай как прошел день и смотри на динамику'
 privacy='Бот сохраняет твой Telegram ID, настройки, ответы и тексты маленьких побед на сервере. Другим участникам они недоступны. У администратора сервера есть доступ к базе. Удалить данные можно через /delete. Сообщения в Telegram останутся.'
 questions=['Какое сегодня было настроение?', 'Сколько сил у тебя было сегодня?', 'Какой уровень тревоги был сегодня?']
 labels=['Настроение','Энергия','Тревога']
 options=[['Плохое','Нейтральное','Хорошее'],['Мало сил','Умеренно','Много сил'],['Без тревоги','Лёгкая','Умеренная','Сильная']]
+# Сохраняем коды первых трёх оценок из v4.
+options[0].extend(['Скорее плохое','Скорее хорошее'])
+questions.append('Что сегодня больше всего повлияло на твоё настроение?')
+options.append(['Работа','Друзья','Семья','Отношения','Учёба','Хобби','Свой вариант'])
+def choices_for(n):
+    order=[0,3,1,4,2] if n==0 else range(len(options[n]))
+    return [(options[n][j],str(j)) for j in order]
+
 menu=[('Запись за сегодня','today'),('Мои маленькие победы','proud'),('История','history'),('Неделя','week'),('Месяц','month'),('Напоминания','settings'),('О данных','privacy')]
+cover=Path(__file__).with_name('cover.jpg').read_bytes()
 photo=Path(__file__).with_name('avatar.jpg').read_bytes()
 
 commands=[('Все команды','menu')]+menu+[('Удалить данные','delete'),('Начать','start')]
@@ -29,7 +38,7 @@ def api(method,upload=False,**args):
     else:
         boundary=secrets.token_hex(16)
         body=bytearray()
-        for k,v in list(args.items())+([('file',photo)] if upload else []):
+        for k,v in list(args.items())+([('file',cover if method=='sendPhoto' else photo)] if upload else []):
             body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"'.encode())
             if isinstance(v,bytes):
                 body.extend(b'; filename="avatar.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'+v)
@@ -93,11 +102,26 @@ def show(i,msg,buttons=None,state='',answers='',day=None,picture=False):
 back=[]
 def ask(i,day,a=''):
     n=len(a)
-    return show(i,f'{n+1} из 3  ·  {day[8:]}.{day[5:7]}\n\n'+questions[n],
-        [(s,str(j)) for j,s in enumerate(options[n])]+back,'ask',a,day)
+    return show(i,f'{n+1} из 4  ·  {day[8:]}.{day[5:7]}\n\n'+questions[n],
+        choices_for(n)+back,'ask',a,day)
+
+def factor(a):
+    if len(a)<4:return ''
+    return a[4:] if a[3]=='6' else options[3][int(a[3])]
 
 def summary(a):
-    return ' · '.join(options[j][int(x)] for j,x in enumerate(a))
+    line=' · '.join(options[j][int(x)] for j,x in enumerate(a[:3]))
+    return line+(' · '+factor(a) if factor(a) else '')
+
+def finish(i,u,a,trial):
+    if trial:
+        return show(i,'Готово! Вот как выглядит запись.\n\n'+summary(a)+'\n\nЭто была проба. Ответы не добавлены в дневник. '+upcoming(u))
+    db.execute('INSERT OR REPLACE INTO entries VALUES(?,?,?)',(i,u['day'],a))
+    return show(i,'Запись сохранена за '+u['day']+'\n\n'+summary(a)+'\n\nХочешь уделить ещё минуту себе и вспомнить, за что сегодня можно себя похвалить?', [('Да, хочу','write'),('На сегодня всё','skip')],'offer',day=u['day'])
+
+def complete(i,u,a,trial):
+    if a[3]!='6':return finish(i,u,a,trial)
+    return show(i,'Что повлияло на настроение? Напиши свой вариант одним сообщением до 32 символов.',[('Вернуться к категориям','categories')],'trial_other' if trial else 'other',a,u['day'])
 
 def report(i,d,n):
     start=d-timedelta(days=n-1)
@@ -106,9 +130,14 @@ def report(i,d,n):
     out=[f'{start:%d.%m} — {d:%d.%m}\nЗаполнено дней — {len(rows)} из {n}']
     for j,title in enumerate(labels):
         out.append('\n'+title)
-        for k,s in enumerate(options[j]):
+        for s,k in choices_for(j):
             count=sum(r[0][j]==str(k) for r in rows)
             out.append(f'{s} — {count}')
+    from collections import Counter
+    counts=Counter(factor(r[0]).casefold() for r in rows if factor(r[0]))
+    if counts:
+        out.append('\nЧто влияло на настроение')
+        out.extend(f'{item.capitalize()} — {count}' for item,count in counts.most_common())
     return '\n'.join(out)
 
 choices=[('В 21:00 по Москве','default'),('Выбрать другое время','custom')]
@@ -126,12 +155,12 @@ def setup(i,hour,zone):
     now=local(u)
     if now.strftime('%H:%M')>hour:
         db.execute('UPDATE users SET sent=? WHERE id=?',(now.date().isoformat(),i))
-    return show(i,'Давай попробуем заполнить дневник. Ответь на три вопроса с помощью кнопок. Пробная запись не попадёт в историю и статистику.\n\n'+upcoming(u),[('Попробовать заполнить','demo')],'preview')
+    return show(i,'Давай попробуем заполнить дневник. Ответь на четыре вопроса с помощью кнопок. Пробная запись не попадёт в историю и статистику.\n\n'+upcoming(u),[('Попробовать заполнить','demo')],'preview')
 
 def demo(i,a=''):
     n=len(a)
-    return show(i,f'Пробная запись  ·  {n+1} из 3\n\n'+questions[n],
-                [(s,str(j)) for j,s in enumerate(options[n])],'demo',a)
+    return show(i,f'Пробная запись  ·  {n+1} из 4\n\n'+questions[n],
+                choices_for(n),'demo',a)
 
 def handle(update):
     cb=update.get('callback_query')
@@ -168,11 +197,19 @@ def handle(update):
                 if -720<=zone<=840:return setup(i,h.zfill(2)+':'+m,zone)
             return show(i,'Напиши время по Москве, например 22:30. Для другого часового пояса добавь смещение, например 20:30 +05:00.',choices,'custom')
         return show(i,prompt,choices,'choose')
+    if u['state'] in ('trial_other','other') and cmd in ('','categories'):
+        trial=u['state']=='trial_other'
+        if cmd=='categories':
+            return demo(i,u['answers'][:3]) if trial else ask(i,u['day'],u['answers'][:3])
+        value=' '.join(raw.split())
+        if not value or len(value)>32 or value.startswith('/'):
+            return complete(i,u,u['answers'],trial)
+        return finish(i,u,u['answers']+value,trial)
     if u['state'] in ('demo','preview') and cmd not in ('delete','today','settings'):
         a=u['answers']
         if cb and cmd in map(str,range(len(options[len(a)]))):a+=cmd
-        if len(a)<3:return demo(i,a)
-        return show(i,'Готово! Вот как выглядит запись.\n\n'+summary(a)+'\n\nЭто была проба. Ответы не добавлены в дневник. '+upcoming(u))
+        if len(a)<4:return demo(i,a)
+        return complete(i,u,a,True)
     d=local(u).date()
     day=d.isoformat()
     if cmd=='proud' or (cb and cmd.startswith('page:')):
@@ -181,7 +218,7 @@ def handle(update):
         msg='Мои маленькие победы'
         for r in rows[:3]:
             msg+='\n\n'+datetime.fromisoformat(r['day']).strftime('%d.%m.%Y')+'\n'+r['note']
-        if not rows:msg+='\n\nЗдесь пока нет записей. После трёх вопросов в /today можно написать, за что хочется себя похвалить.'
+        if not rows:msg+='\n\nЗдесь пока нет записей. После четырёх вопросов в /today можно написать, за что хочется себя похвалить.'
         buttons=[]
         if page:buttons.append(('Более новые','page:'+str(page-1)))
         if len(rows)>3:buttons.append(('Более ранние','page:'+str(page+1)))
@@ -199,7 +236,7 @@ def handle(update):
     if cmd in ('week','month'):return show(i,report(i,d,7 if cmd=='week' else 30))
     if cmd=='history':
         rows=db.execute('SELECT day,answers FROM entries WHERE uid=? ORDER BY day DESC LIMIT 30',(i,)).fetchall()
-        return show(i,'Последние записи\nНастроение · Энергия · Тревога\n\n'+('\n'.join(r[0]+'   '+summary(r[1]) for r in rows) or 'Здесь появится твоя первая запись.'))
+        return show(i,'Последние записи\nНастроение · Энергия · Тревога · Влияние\n\n'+('\n'.join(r[0]+'   '+summary(r[1]) for r in rows) or 'Здесь появится твоя первая запись.'))
     if cmd=='privacy':return show(i,privacy)
     if cmd=='delete':return show(i,'Удалить все записи и отключить напоминания? Восстановить дневник не получится.',[('Да, удалить всё','erase'),('Отмена','menu')]+back,'confirm')
     if cmd=='erase' and u['state']=='confirm':
@@ -228,9 +265,8 @@ def handle(update):
         a=u['answers']
         if not cb or cmd not in map(str,range(len(options[len(a)]))):return ask(i,u['day'],a)
         a+=cmd
-        if len(a)<3:return ask(i,u['day'],a)
-        db.execute('INSERT OR REPLACE INTO entries VALUES(?,?,?)',(i,u['day'],a))
-        return show(i,'Запись сохранена за '+u['day']+'\n\n'+summary(a)+'\n\nХочешь уделить ещё минуту себе и вспомнить, за что сегодня можно себя похвалить?', [('Да, хочу','write'),('На сегодня всё','skip')],'offer',day=u['day'])
+        if len(a)<4:return ask(i,u['day'],a)
+        return complete(i,u,a,False)
     return show(i,name+'\n\n'+navigation,[],state='')
 
 def reminders():
@@ -241,7 +277,7 @@ def reminders():
         if not 0<=delta<30 or u['sent']==day:continue
         i=u['id']
         if db.execute('SELECT 1 FROM entries WHERE uid=? AND day=?',(i,day)).fetchone():continue
-        if u['state']=='ask' and u['day']==day:continue
+        if u['state'] in ('ask','other') and u['day']==day:continue
         try:
             api('sendMessage',chat_id=i,text='Как прошёл твой день? Пора заполнить дневник настроения.',
                 reply_markup={'inline_keyboard':[[{'text':'Заполнить дневник','callback_data':'rem'+day+'|today'}]]})
@@ -254,22 +290,22 @@ def reminders():
 
 def main():
     os.umask(0o077)
-    print('Старт v4. Открываю базу')
+    print('Старт v5. Открываю базу')
     init(os.getenv('DATA_DIR','data'))
-    print('Старт v4. Проверяю Telegram')
+    print('Старт v5. Проверяю Telegram')
     me=api('getMe')
     import threading
     def configure():
         def optional(method,**kwargs):
             try:return api(method,**kwargs)
             except Exception as exc:print('Пропускаю настройку',method,type(exc).__name__)
-        optional('setMyName',name=name)
+
         optional('setMyDescription',description=intro)
-        optional('setMyShortDescription',short_description='Три вопроса в конце дня и твоя статистика за 7 и 30 дней.')
+        optional('setMyShortDescription',short_description='Четыре вопроса в конце дня и твоя статистика за 7 и 30 дней.')
         optional('setMyCommands',commands=[dict(command=v,description=t) for t,v in commands])
-        photos=optional('getUserProfilePhotos',user_id=me['id'])
-        if photos and not photos['total_count']:
-            optional('setMyProfilePhoto',upload=True,photo={'type':'static','photo':'attach://file'})
+        marker=Path(os.getenv('DATA_DIR','data'))/('green-v5-'+str(me['id']))
+        if not marker.exists() and optional('setMyProfilePhoto',upload=True,photo={'type':'static','photo':'attach://file'}):
+            marker.touch()
     threading.Thread(target=configure,daemon=True).start()
     print('Готово @'+me['username'])
     offset=0
