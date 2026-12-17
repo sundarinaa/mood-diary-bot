@@ -18,7 +18,7 @@ def choices_for(n):
     order=[0,3,1,4,2] if n==0 else range(len(options[n]))
     return [(options[n][j],str(j)) for j in order]
 
-menu=[('Запись за сегодня','today'),('Мои маленькие победы','proud'),('История','history'),('Неделя','week'),('Месяц','month'),('Напоминания','settings'),('О данных','privacy')]
+menu=[('Сделать запись','today'),('Мои маленькие победы','proud'),('Динамика за неделю','week'),('Динамика за месяц','month'),('Настройки','settings'),('О данных','privacy')]
 cover=Path(__file__).with_name('cover.jpg').read_bytes()
 photo=Path(__file__).with_name('avatar.jpg').read_bytes()
 
@@ -124,20 +124,55 @@ def complete(i,u,a,trial):
     return show(i,'Что повлияло на настроение? Напиши свой вариант одним сообщением до 32 символов.',[('Вернуться к категориям','categories')],'trial_other' if trial else 'other',a,u['day'])
 
 def report(i,d,n):
-    start=d-timedelta(days=n-1)
-    rows=db.execute('SELECT answers FROM entries WHERE uid=? AND day BETWEEN ? AND ?',(i,start.isoformat(),d.isoformat())).fetchall()
-    if not rows: return 'За этот период записей пока нет.'
-    out=[f'{start:%d.%m} — {d:%d.%m}\nЗаполнено дней — {len(rows)} из {n}']
-    for j,title in enumerate(labels):
-        out.append('\n'+title)
-        for s,k in choices_for(j):
-            count=sum(r[0][j]==str(k) for r in rows)
-            out.append(f'{s} — {count}')
     from collections import Counter
-    counts=Counter(factor(r[0]).casefold() for r in rows if factor(r[0]))
+    from decimal import Decimal, ROUND_HALF_UP
+    start=d-timedelta(days=n-1)
+    def period(first,last):
+        return [r[0] for r in db.execute(
+            'SELECT answers FROM entries WHERE uid=? AND day BETWEEN ? AND ? ORDER BY day',
+            (i,first.isoformat(),last.isoformat()))]
+    current=period(start,d)
+    prev_start=start-timedelta(days=n)
+    prev_end=start-timedelta(days=1)
+    previous=period(prev_start,prev_end)
+    title='Динамика за неделю' if n==7 else 'Динамика за месяц'
+    out=[title,f'{start:%d.%m} — {d:%d.%m}  ·  Записей {len(current)} из {n}']
+    if not current:
+        return '\n'.join(out)+'\n\nЗа этот период записей пока нет.\n/today — Сделать запись'
+    def fmt(x):
+        return str(x.quantize(Decimal('0.1'),rounding=ROUND_HALF_UP)).replace('.',',')
+    def avg(rows,j):
+        # Numeric storage keys preserve the original three mood choices.
+        keys=[key for _,key in choices_for(j)]
+        return Decimal(sum(keys.index(a[j]) for a in rows))/len(rows)+(0 if j==2 else 1)
+    out.append('\nСредние оценки')
+    for j,title in enumerate(labels):
+        values=choices_for(j)
+        x=avg(current,j)
+        idx=int(x.to_integral_value(rounding=ROUND_HALF_UP))-(0 if j==2 else 1)
+        out.append(f'{title} — {fmt(x)} · {values[idx][0].lower()}')
+    out.append('\nШкалы · настроение 1–5, энергия 1–3, тревога 0–3')
+    if previous:
+        out.append(f'\nСравнение с {prev_start:%d.%m} — {prev_end:%d.%m} ({len(previous)} из {n} дней)')
+        for j,title in enumerate(labels):
+            diff=avg(current,j)-avg(previous,j)
+            value='без изменений' if fmt(abs(diff))=='0,0' else ('+' if diff>0 else '−')+fmt(abs(diff))
+            out.append(title+' · '+value)
+    else:
+        out.append('\nЗа предыдущий период нет записей для сравнения.')
+    names={}
+    counts=Counter()
+    for a in current:
+        item=factor(a)
+        if item:
+            names.setdefault(item.casefold(),item)
+            counts[item.casefold()]+=1
     if counts:
-        out.append('\nЧто влияло на настроение')
-        out.extend(f'{item.capitalize()} — {count}' for item,count in counts.most_common())
+        out.append('\nЧто чаще всего влияло на настроение')
+        for key,count in counts.most_common(3):
+            word='день' if count in (1,21) else 'дня' if count in (2,3,4,22,23,24) else 'дней'
+            out.append(f'{names[key]} — {count} {word}')
+    out.append('\nПропущенные дни не учитываются.')
     return '\n'.join(out)
 
 choices=[('В 21:00 по Москве','default'),('Выбрать другое время','custom')]
@@ -234,9 +269,6 @@ def handle(update):
         return show(i,'Запись добавлена в /proud. Спасибо, что уделяешь себе время. До завтра!')
     if cmd=='today':return ask(i,day)
     if cmd in ('week','month'):return show(i,report(i,d,7 if cmd=='week' else 30))
-    if cmd=='history':
-        rows=db.execute('SELECT day,answers FROM entries WHERE uid=? ORDER BY day DESC LIMIT 30',(i,)).fetchall()
-        return show(i,'Последние записи\nНастроение · Энергия · Тревога · Влияние\n\n'+('\n'.join(r[0]+'   '+summary(r[1]) for r in rows) or 'Здесь появится твоя первая запись.'))
     if cmd=='privacy':return show(i,privacy)
     if cmd=='delete':return show(i,'Удалить все записи и отключить напоминания? Восстановить дневник не получится.',[('Да, удалить всё','erase'),('Отмена','menu')]+back,'confirm')
     if cmd=='erase' and u['state']=='confirm':
@@ -250,7 +282,7 @@ def handle(update):
         if cmd=='clock':return show(i,'Введи время и смещение от UTC одним сообщением. Например, для Москвы 21:00 +03:00. При сезонном переводе часов обнови смещение вручную.',back,'clock')
         z=u['zone']
         on=u['enabled']
-        return show(i,f"Напоминания {'включены' if on else 'выключены'}\n{u['hour']}  UTC{'+' if z>=0 else '-'}{abs(z)//60:02}:{abs(z)%60:02}\n\nЕсли запись уже есть, я пропущу этот день.",
+        return show(i,f"Настройки\n\nНапоминания {'включены' if on else 'выключены'}\n{u['hour']}  UTC{'+' if z>=0 else '-'}{abs(z)//60:02}:{abs(z)%60:02}\n\nЕсли запись уже есть, я пропущу этот день.",
             [('Выключить' if on else 'Включить','toggle'),('Изменить время и включить','clock')]+back)
     if not cmd and u['state']=='clock':
         match=re.fullmatch(r'([01]\d|2[0-3]):([0-5]\d) ([+-])(\d\d):([0-5]\d)',raw)
@@ -290,9 +322,9 @@ def reminders():
 
 def main():
     os.umask(0o077)
-    print('Старт v5. Открываю базу')
+    print('Старт v6. Открываю базу')
     init(os.getenv('DATA_DIR','data'))
-    print('Старт v5. Проверяю Telegram')
+    print('Старт v6. Проверяю Telegram')
     me=api('getMe')
     import threading
     def configure():
