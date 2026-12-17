@@ -18,17 +18,26 @@ navigation='\n'.join('/'+v+' — '+t for t,v in commands)
 class Error(Exception): pass
 
 def api(method,upload=False,**args):
-    boundary=secrets.token_hex(16)
-    body=bytearray()
-    for k,v in list(args.items())+([('file',photo)] if upload else []):
-        body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"'.encode())
-        if isinstance(v,bytes):
-            body.extend(b'; filename="avatar.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'+v)
-        else:
-            body.extend(b'\r\n\r\n'+(v if isinstance(v,str) else json.dumps(v,ensure_ascii=False)).encode())
-        body.extend(b'\r\n')
-    body.extend(f'--{boundary}--\r\n'.encode())
-    req=Request('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/'+method,bytes(body),{'Content-Type':'multipart/form-data; boundary='+boundary})
+    token=os.environ.get('BOT_TOKEN','').strip()
+    if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+',token):
+        raise SystemExit('Проверь BOT_TOKEN в Railway. Нужен только токен от BotFather без кавычек.')
+    url='https://api.telegram.org/bot'+token+'/'+method
+    if not args and not upload:
+        req=Request(url,method='GET')
+    elif not upload:
+        req=Request(url,json.dumps(args,ensure_ascii=False).encode(),{'Content-Type':'application/json'})
+    else:
+        boundary=secrets.token_hex(16)
+        body=bytearray()
+        for k,v in list(args.items())+([('file',photo)] if upload else []):
+            body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"'.encode())
+            if isinstance(v,bytes):
+                body.extend(b'; filename="avatar.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'+v)
+            else:
+                body.extend(b'\r\n\r\n'+(v if isinstance(v,str) else json.dumps(v,ensure_ascii=False)).encode())
+            body.extend(b'\r\n')
+        body.extend(f'--{boundary}--\r\n'.encode())
+        req=Request(url,bytes(body),{'Content-Type':'multipart/form-data; boundary='+boundary})
     try:
         with urlopen(req,timeout=40) as r:
             return json.load(r)['result']
@@ -36,6 +45,11 @@ def api(method,upload=False,**args):
         if e.code==429:
             time.sleep(json.load(e).get('parameters',{}).get('retry_after',5))
             return api(method,upload,**args)
+        detail=''
+        if method=='getMe':
+            try:detail=json.load(e).get('description','').replace(token,'[hidden]')[:160]
+            except (ValueError,AttributeError):pass
+        print('Telegram',method,e.code,detail)
         raise Error(e.code) from None
 
 def init(folder):
@@ -238,14 +252,16 @@ def main():
     os.umask(0o077)
     init(os.getenv('DATA_DIR','data'))
     me=api('getMe')
-    api('setMyName',name=name)
-    api('setMyDescription',description=intro)
-    api('setMyShortDescription',short_description='Три вопроса в конце дня и твоя статистика за 7 и 30 дней.')
-    api('setMyCommands',commands=[dict(command=v,description=t) for t,v in commands])
-    try:
-        if not api('getUserProfilePhotos',user_id=me['id'])['total_count']:
-            api('setMyProfilePhoto',True,photo={'type':'static','photo':'attach://file'})
-    except Error:print('Загрузи avatar.jpg через BotFather')
+    def optional(method,**kwargs):
+        try:return api(method,**kwargs)
+        except Exception as exc:print('Пропускаю настройку',method,type(exc).__name__)
+    optional('setMyName',name=name)
+    optional('setMyDescription',description=intro)
+    optional('setMyShortDescription',short_description='Три вопроса в конце дня и твоя статистика за 7 и 30 дней.')
+    optional('setMyCommands',commands=[dict(command=v,description=t) for t,v in commands])
+    photos=optional('getUserProfilePhotos',user_id=me['id'])
+    if photos and not photos['total_count']:
+            optional('setMyProfilePhoto',True,photo={'type':'static','photo':'attach://file'})
     print('Готово @'+me['username'])
     offset=0
     check=0
