@@ -42,6 +42,9 @@ def api(method,upload=False,**args):
         with urlopen(req,timeout=40) as r:
             return json.load(r)['result']
     except HTTPError as e:
+        if e.code==429 and method.startswith('setMy'):
+            print('Telegram отложил настройку',method)
+            raise Error(429) from None
         if e.code==429:
             time.sleep(json.load(e).get('parameters',{}).get('retry_after',5))
             return api(method,upload,**args)
@@ -83,7 +86,8 @@ def show(i,msg,buttons=None,state='',answers='',day=None,picture=False):
         msg+='\n\n/menu — все команды'
     kb={'inline_keyboard':[[dict(text=t,callback_data=key+'|'+v)] for t,v in buttons]}
     if picture:
-        return api('sendPhoto',True,chat_id=i,photo='attach://file',caption=msg,**({"reply_markup":kb} if buttons else {}))
+        try:return api('sendPhoto',True,chat_id=i,photo='attach://file',caption=msg,**({"reply_markup":kb} if buttons else {}))
+        except Exception as exc:print('Приветствие без фото',type(exc).__name__)
     return api('sendMessage',chat_id=i,text=msg,**({"reply_markup":kb} if buttons else {}))
 
 back=[]
@@ -250,18 +254,23 @@ def reminders():
 
 def main():
     os.umask(0o077)
+    print('Старт v4. Открываю базу')
     init(os.getenv('DATA_DIR','data'))
+    print('Старт v4. Проверяю Telegram')
     me=api('getMe')
-    def optional(method,**kwargs):
-        try:return api(method,**kwargs)
-        except Exception as exc:print('Пропускаю настройку',method,type(exc).__name__)
-    optional('setMyName',name=name)
-    optional('setMyDescription',description=intro)
-    optional('setMyShortDescription',short_description='Три вопроса в конце дня и твоя статистика за 7 и 30 дней.')
-    optional('setMyCommands',commands=[dict(command=v,description=t) for t,v in commands])
-    photos=optional('getUserProfilePhotos',user_id=me['id'])
-    if photos and not photos['total_count']:
-            optional('setMyProfilePhoto',True,photo={'type':'static','photo':'attach://file'})
+    import threading
+    def configure():
+        def optional(method,**kwargs):
+            try:return api(method,**kwargs)
+            except Exception as exc:print('Пропускаю настройку',method,type(exc).__name__)
+        optional('setMyName',name=name)
+        optional('setMyDescription',description=intro)
+        optional('setMyShortDescription',short_description='Три вопроса в конце дня и твоя статистика за 7 и 30 дней.')
+        optional('setMyCommands',commands=[dict(command=v,description=t) for t,v in commands])
+        photos=optional('getUserProfilePhotos',user_id=me['id'])
+        if photos and not photos['total_count']:
+            optional('setMyProfilePhoto',upload=True,photo={'type':'static','photo':'attach://file'})
+    threading.Thread(target=configure,daemon=True).start()
     print('Готово @'+me['username'])
     offset=0
     check=0
@@ -271,7 +280,10 @@ def main():
                 reminders()
                 check=time.monotonic()+10
             for event in api('getUpdates',offset=offset,timeout=10,allowed_updates=['message','callback_query']):
-                try:handle(event)
+                try:
+                    print('Получено событие Telegram')
+                    handle(event)
+                    print('Обработка завершена')
                 except Exception as e:
                     db.rollback()
                     print('Ошибка обработки',type(e).__name__)
